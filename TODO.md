@@ -8,6 +8,15 @@
 - Reported: the window closes instantly during merging (user, windowed, release build). On the RX 7800 XT
   (RADV) every start crashed in `vkCreateComputePipelines` until fa8009a (invalid SPIR-V from
   `blockSum`), which may have been this. Needs a windowed retest on that machine.
+- `zig build bench -- 4000000 30 gpu` hung the GPU (amdgpu ring timeout and reset, then
+  VK_ERROR_DEVICE_LOST every tick) because the bench used the default 1M capacity for any n. Merged
+  2026-11-15 (game-bench): the bench sizes capacity to n (out-of-range n exits 2) and spawns beyond
+  capacity are refused at queue time (`spawnRoom`), so bounds are never sized for balls that get
+  dropped. Root cause NOT confirmed: reviewer's hypothesis is 1M balls in a play area sized for 4M
+  (sparse gravity tree/grid). Still to do with the GPU idle: retake the 1M/4M/16M per-pass table
+  (the agent's table was taken while a game held the GPU; buffers were 292 MiB at 1M, 849 MiB at
+  4M, 3077 MiB at 16M) and check that a sparse world (few balls, huge bounds) cannot hang the GPU.
+  Galaxy `queueBody` is not capped by `spawnRoom` (bounds there do not come from total_area).
 - Merge events: 32k per tick; pairs that don't fit merge next tick (game-fixes, 2026-11-13).
 - Zig's SPIR-V backend omits the `Block` decoration (VUID-04680); `src/tools/spirv_fixup.zig` patches
   it at build time (9d83558). Every shader passes `spirv-val --target-env vulkan1.2`
@@ -96,8 +105,13 @@ Decisions for the user (block the phases marked):
      Hyprland crashed, 15:45 on 2026-11-15; whether the run caused it is unknown, Hyprland crashed
      again 28 s after the sim was gone). `--walk` is not stored in snapshots: a bit-identical restart
      needs the same flag. Far cells still use f32 offsets (reviewer estimate: up to ~4e-3 relative on
-     one cell for wide outskirt groups, unmeasured). Not started: WP7 CUDA/PTX backend (waiting on
-     cluster info).
+     one cell for wide outskirt groups, unmeasured). WP7 CUDA/PTX backend, first half merged 2026-11-15:
+     `zig build ptx` emits all five k3 kernel files as PTX (sm_80; direct 1, step 4, tree 10,
+     sort 6, walk 12 entries) through a backend switch in `k3/common.zig`; host contract and the
+     per-entry block-size table in docs/ptx.md. Compile-only: nothing assembled (no ptxas) or run
+     (no NVIDIA GPU). k3_walk.spv no longer carries tree's entry points (12, was 22). Open: no
+     `.maxntid` is emitted (a 1024-thread walk entry may fail to launch); host side (Backend
+     interface over SDL_GPU or a dlopened libcuda), which waits on cluster info.
 - D2 Cluster: Alabama Supercomputer Center (docs https://hpcdocs.asc.edu/, being researched); which system, which GPUs, is Vulkan usable on compute nodes (else a CUDA/OpenCL backend),
      scheduler (Slurm?), GPUs per job, walltime, storage quota. On a compute node:
      `nvidia-smi`, `vulkaninfo --summary`, `sinfo`. Blocks 10+.
