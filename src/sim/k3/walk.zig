@@ -35,11 +35,10 @@ const status_leaves: u32 = 6;
 const status_overflow: u32 = 8;
 
 /// One tile of an opened leaf (walkGroup): positions, and masses over box_scale^2 (quantaPair).
+/// One 16-byte record per body, so a pair reads its operands with one LDS load.
 const max_group: u32 = 64;
-const sh_px = C.Shared(u32, max_group, "sh_px");
-const sh_py = C.Shared(u32, max_group, "sh_py");
-const sh_pz = C.Shared(u32, max_group, "sh_pz");
-const sh_m = C.Shared(f32, max_group, "sh_m");
+const TileBody = extern struct { x: u32, y: u32, z: u32, m: f32 };
+const sh_tile = C.Shared(TileBody, max_group, "sh_tile");
 
 // A leaf above max_group bodies must be one run of equal keys (bigLeafBlock); that holds only if no leaf is capped above it.
 comptime {
@@ -50,14 +49,24 @@ fn cc(comptime x: u32) @import("std").builtin.CallingConvention {
     return .{ .spirv_kernel = .{ .x = x, .y = 1, .z = 1 } };
 }
 
-/// Profiling switches (walk3_tests "profile"); the shipped entry points use the defaults.
+/// Profiling switches (walk3_tests "profile"); the shipped entry points use the defaults, apart
+/// from `pot`.
 const Variant = struct {
+    /// Group walk: also sum the potential. Without it the kernel ignores sim3_flag_potential and
+    /// leaf pairs need no self test (walk3.zig picks the entry point by that flag).
+    pot: bool = true,
     /// vel = (visits, cells, pairs) instead of the kick.
     stats: bool = false,
     /// Leaf pairs without their pos/mass loads.
     no_leaf_mem: bool = false,
     /// Skip leaf pairs altogether.
     no_leaf: bool = false,
+    /// Accepted cells add their mass instead of the far-field term (no quad load).
+    no_cell: bool = false,
+    /// Groups are the blocks [q gs, q gs + gs) of the body order instead of tree nodes.
+    blocks: bool = false,
+    /// Load each visited node's quadrupole with the node, before the opening test.
+    prefetch_quad: bool = false,
 };
 
 const Acc = struct {
@@ -73,7 +82,7 @@ const Acc = struct {
 };
 
 /// Far field of node `idx`; r is target minus com.
-inline fn cellTerm(a: *Acc, q: L.NodeQuad, nmass: f32, rx: f32, ry: f32, rz: f32, r2: f32, eps2: f32) void {
+inline fn cellTerm(a: *Acc, q: L.NodeQuad, nmass: f32, rx: f32, ry: f32, rz: f32, r2: f32, eps2: f32, comptime with_pot: bool) void {
     a.cells += 1;
     const inv = 1.0 / @sqrt(r2 + eps2);
     const inv2 = inv * inv;
@@ -88,7 +97,7 @@ inline fn cellTerm(a: *Acc, q: L.NodeQuad, nmass: f32, rx: f32, ry: f32, rz: f32
     a.x += mono * rx + qx * inv5 + quad_r * rx;
     a.y += mono * ry + qy * inv5 + quad_r * ry;
     a.z += mono * rz + qz * inv5 + quad_r * rz;
-    a.phi += -nmass * inv - 0.5 * rqr * inv5;
+    if (with_pot) a.phi += -nmass * inv - 0.5 * rqr * inv5;
 }
 
 /// Softened pair with body p of mass m.
@@ -122,7 +131,7 @@ inline fn finish(i: u32, a: Acc, comptime vr: Variant) void {
         C.store(vel, i, .{ .x = v.x + gx * k, .y = v.y + gy * k, .z = v.z + gz * k });
     }
     C.store(amag, i, @sqrt(gx * gx + gy * gy + gz * gz));
-    if (params.flags & L.sim3_flag_potential != 0) {
+    if (vr.pot and params.flags & L.sim3_flag_potential != 0) {
         C.store(pot, i, g * (a.phi + a.phi_q * params.box_scale));
     }
 }
@@ -152,7 +161,7 @@ inline fn walkBody(comptime gs: u32, comptime vr: Variant) void {
         const rz = C.delta(me.z, nd.com.z) * bs;
         const r2 = rx * rx + ry * ry + rz * rz;
         if (r2 > nd.open_r2 and r2 > near2) {
-            cellTerm(&a, C.load(quads, idx), nd.mass, rx, ry, rz, r2, eps2);
+            cellTerm(&a, C.load(quads, idx), nd.mass, rx, ry, rz, r2, eps2, true);
             idx = nd.skip;
         } else if (nd.child & leaf_flag != 0) {
             const first = nd.child & ~leaf_flag;
@@ -192,6 +201,10 @@ inline fn walkNodes(comptime gs: u32, comptime vr: Variant) void {
     if (C.load(status, s0 + status_overflow) != 0) {
         const i = w * gs + lid;
         if (i < params.n) finish(i, .{}, vr);
+        return;
+    }
+    if (vr.blocks) {
+        if (w < (params.n + gs - 1) / gs) walkGroup(gs, w * gs, @min(gs, params.n - w * gs), lid, vr);
         return;
     }
     groupNode(gs, w, C.load(status, s0 + status_leaves), lid, vr);
@@ -311,6 +324,7 @@ inline fn walkGroup(comptime gs: u32, g0: u32, gn: u32, lid: u32, comptime vr: V
     var idx: u32 = 0;
     while (idx != end) {
         const nd = C.load(nodes, idx);
+        const nq = if (vr.prefetch_quad) C.load(quads, idx) else undefined;
         a.visits += 1;
         // Squared distance from the com to the nearest point of the box (ref3.boxDist2). The gaps
         // are uniform integers, so they stay on the scalar ALU; squared in quanta^2, scaled once.
@@ -322,7 +336,9 @@ inline fn walkGroup(comptime gs: u32, g0: u32, gn: u32, lid: u32, comptime vr: V
             const rx = C.delta(lo.x, nd.com.x) * bs + mx;
             const ry = C.delta(lo.y, nd.com.y) * bs + my;
             const rz = C.delta(lo.z, nd.com.z) * bs + mz;
-            cellTerm(&a, C.load(quads, idx), nd.mass, rx, ry, rz, rx * rx + ry * ry + rz * rz, eps2);
+            if (vr.no_cell) {
+                a.x += nd.mass * rx;
+            } else cellTerm(&a, if (vr.prefetch_quad) nq else C.load(quads, idx), nd.mass, rx, ry, rz, rx * rx + ry * ry + rz * rz, eps2, vr.pot);
             idx = nd.skip;
         } else if (nd.child & leaf_flag != 0) {
             const lfirst = nd.child & ~leaf_flag;
@@ -334,19 +350,17 @@ inline fn walkGroup(comptime gs: u32, g0: u32, gn: u32, lid: u32, comptime vr: V
                 C.barrier();
                 if (lid < tn) {
                     const p = if (vr.no_leaf_mem) L.Pos3{ .x = lo.x +% lid, .y = lo.y, .z = lo.z } else C.load(pos, tb + lid);
-                    sh_px[lid] = p.x;
-                    sh_py[lid] = p.y;
-                    sh_pz[lid] = p.z;
-                    sh_m[lid] = (if (vr.no_leaf_mem) bs else C.load(mass, tb + lid)) * inv_bs2;
+                    const m = (if (vr.no_leaf_mem) bs else C.load(mass, tb + lid)) * inv_bs2;
+                    sh_tile[lid] = .{ .x = p.x, .y = p.y, .z = p.z, .m = m };
                 }
                 C.barrier();
                 // Self pair by index, as in ref3; branch-free so the loop can be unrolled.
                 var t: u32 = 0;
                 while (t + 1 < tn) : (t += 2) {
-                    quantaPair(&a, tb + t == i, me, t, eps2_q);
-                    quantaPair(&a, tb + t + 1 == i, me, t + 1, eps2_q);
+                    quantaPair(&a, tb + t == i, me, t, eps2_q, vr.pot);
+                    quantaPair(&a, tb + t + 1 == i, me, t + 1, eps2_q, vr.pot);
                 }
-                if (t < tn) quantaPair(&a, tb + t == i, me, t, eps2_q);
+                if (t < tn) quantaPair(&a, tb + t == i, me, t, eps2_q, vr.pot);
             }
             idx = nd.skip;
         } else idx = nd.child;
@@ -363,20 +377,30 @@ inline fn gap(l: u32, h: u32, v: u32) u32 {
 /// prescaled by 1/bs^2 (and eps^2 by the same), m_q d / |d|^3 is the physical acceleration and
 /// m_q / |d| is the potential over bs. Offsets from the group box as f32 would save the
 /// conversions but round coincident bodies (escapers stuck at a wall) apart.
-inline fn quantaPair(a: *Acc, self: bool, me: L.Pos3, t: u32, eps2_q: f32) void {
-    if (!self) a.pairs += 1;
-    const dx = C.delta(sh_px[t], me.x);
-    const dy = C.delta(sh_py[t], me.y);
-    const dz = C.delta(sh_pz[t], me.z);
-    const m = if (self) 0 else sh_m[t];
-    // 1 keeps the self term finite when eps is 0.
-    const s = if (self) 1 else dx * dx + dy * dy + dz * dz + eps2_q;
+///
+/// Without `with_pot` the self pair needs no test: its offsets are 0, so it adds exactly +0 to the
+/// acceleration, as the masked term does. Integer offsets make |d|^2 at least 1 for any two
+/// distinct positions, so the floor of 1 changes only coincident pairs, whose force is 0 either
+/// way, and keeps them finite when eps is 0.
+inline fn quantaPair(a: *Acc, self: bool, me: L.Pos3, t: u32, eps2_q: f32, comptime with_pot: bool) void {
+    const b = sh_tile[t];
+    const dx = C.delta(b.x, me.x);
+    const dy = C.delta(b.y, me.y);
+    const dz = C.delta(b.z, me.z);
+    var m = b.m;
+    var s = dx * dx + dy * dy + dz * dz + eps2_q;
+    if (with_pot) {
+        if (!self) a.pairs += 1;
+        if (self) m = 0;
+        // 1 keeps the self term finite when eps is 0.
+        if (self) s = 1;
+    } else s = @max(s, 1);
     const inv = 1.0 / @sqrt(s);
     const w = m * inv * inv * inv;
     a.x += w * dx;
     a.y += w * dy;
     a.z += w * dz;
-    a.phi_q -= m * inv;
+    if (with_pot) a.phi_q -= m * inv;
 }
 
 // Per-body walk, one entry point per workgroup size; the host picks one (walk3.zig `group_sizes`).
@@ -395,8 +419,11 @@ export fn walk512() callconv(cc(512)) void {
 export fn walk1024() callconv(cc(1024)) void {
     walkBody(1024, .{});
 }
-/// The group walk; walk3.zig group_bodies.
+/// The group walk (walk3.zig group_bodies): kick or acceleration only, and with the potential.
 export fn walkGroup64() callconv(cc(64)) void {
+    walkNodes(64, .{ .pot = false });
+}
+export fn walkGroupPot64() callconv(cc(64)) void {
     walkNodes(64, .{});
 }
 
@@ -415,8 +442,20 @@ export fn walkGroupStats64() callconv(cc(64)) void {
     walkNodes(64, .{ .stats = true });
 }
 export fn walkGroupNoLeafMem64() callconv(cc(64)) void {
-    walkNodes(64, .{ .no_leaf_mem = true });
+    walkNodes(64, .{ .pot = false, .no_leaf_mem = true });
 }
 export fn walkGroupNoLeaf64() callconv(cc(64)) void {
-    walkNodes(64, .{ .no_leaf = true });
+    walkNodes(64, .{ .pot = false, .no_leaf = true });
+}
+export fn walkGroupNoCell64() callconv(cc(64)) void {
+    walkNodes(64, .{ .pot = false, .no_leaf = true, .no_cell = true });
+}
+export fn walkGroupBlocks64() callconv(cc(64)) void {
+    walkNodes(64, .{ .pot = false, .blocks = true });
+}
+export fn walkGroupPrefetch64() callconv(cc(64)) void {
+    walkNodes(64, .{ .pot = false, .prefetch_quad = true });
+}
+export fn walkGroupBlocksPrefetch64() callconv(cc(64)) void {
+    walkNodes(64, .{ .pot = false, .blocks = true, .prefetch_quad = true });
 }

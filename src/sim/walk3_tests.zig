@@ -196,6 +196,14 @@ test "walk3: 10k Plummer at theta 0.6 matches direct sum and the ref3 walk, reru
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out.amag), std.mem.sliceAsBytes(again.amag));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out.pot), std.mem.sliceAsBytes(again.pot));
     }
+    // The group walk without the potential (another entry point) gives the same accelerations.
+    {
+        try rig.run(eps, 0, L.sim3_flag_store_accel);
+        const acc = try gpa.alloc(L.Vel3, n);
+        defer gpa.free(acc);
+        try walk3.downloadBytes(dev, rig.vel, std.mem.sliceAsBytes(acc));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out.acc), std.mem.sliceAsBytes(acc));
+    }
     rig.w.mode = .body;
     rig.w.chunk = walk3.chunk_bodies;
     const body = try rig.forces(gpa, eps);
@@ -713,8 +721,10 @@ test "walk3 (tree3 step): profile on GPU-built trees (WALK3_PROFILE=sizes)" {
             std.debug.print("  {s}: per body visits {d:.0} cells {d:.0} pairs {d:.0} (max pairs {d:.0}); longest walk per 32 bodies {d:.0}\n", .{ e.name, sum[0] / nf, sum[1] / nf, sum[2] / nf, maxp, wave_max / nf });
         }
         const entries = [_]Entry{
-            .{ .name = "walk1024", .gs = 1024, .mode = .body },   .{ .name = "walkNoLeafMem", .gs = 1024, .mode = .body },       .{ .name = "walkNoLeaf", .gs = 1024, .mode = .body },
-            .{ .name = "walkGroup64", .gs = 64, .mode = .group }, .{ .name = "walkGroupNoLeafMem64", .gs = 64, .mode = .group }, .{ .name = "walkGroupNoLeaf64", .gs = 64, .mode = .group },
+            .{ .name = "walk1024", .gs = 1024, .mode = .body },           .{ .name = "walkNoLeafMem", .gs = 1024, .mode = .body },            .{ .name = "walkNoLeaf", .gs = 1024, .mode = .body },
+            .{ .name = "walkGroup64", .gs = 64, .mode = .group },         .{ .name = "walkGroupNoLeafMem64", .gs = 64, .mode = .group },      .{ .name = "walkGroupNoLeaf64", .gs = 64, .mode = .group },
+            .{ .name = "walkGroupNoCell64", .gs = 64, .mode = .group },   .{ .name = "walkGroupPot64", .gs = 64, .mode = .group },            .{ .name = "walkGroupBlocks64", .gs = 64, .mode = .group },
+            .{ .name = "walkGroupPrefetch64", .gs = 64, .mode = .group }, .{ .name = "walkGroupBlocksPrefetch64", .gs = 64, .mode = .group },
         };
         for (entries) |e| {
             if (only) |o| if (!listHas(o, std.mem.span(e.name))) continue;
@@ -722,6 +732,190 @@ test "walk3 (tree3 step): profile on GPU-built trees (WALK3_PROFILE=sizes)" {
             defer w.deinit();
             const ms = try timeSimWalk(&s, &w, 0, 3);
             std.debug.print("  {s}: {d:.2} ms (min of 3)\n", .{ e.name, ms });
+        }
+    }
+}
+
+// Shape of the group walk's groups on benchSim's bodies, and the f64 walk's work per group for
+// other ways of cutting the sorted bodies into groups (WALK3_GROUPS=sizes).
+test "walk3 (tree3 step): group shapes (WALK3_GROUPS=sizes)" {
+    const list = envSet("WALK3_GROUPS") orelse return error.SkipZigTest;
+    const gpa = std.heap.smp_allocator;
+    var it = std.mem.tokenizeScalar(u8, list, ',');
+    while (it.next()) |tok| {
+        const n = try std.fmt.parseInt(u32, tok, 10);
+        // Bodies and box of benchSim, tree built on the CPU (the same bytes as the GPU build).
+        var prng = std.Random.DefaultPrng.init(1);
+        const bodies = try ic3.plummer(gpa, prng.random(), n, .{});
+        defer gpa.free(bodies);
+        const box_size = ic3.fitBox(bodies, 4).size;
+        const ipos = try gpa.alloc(ref3.Pos3, n);
+        defer gpa.free(ipos);
+        const imass = try gpa.alloc(f32, n);
+        defer gpa.free(imass);
+        for (bodies, ipos, imass) |bd, *p, *m| {
+            const q = struct {
+                fn f(x: f64, size: f64) u32 {
+                    return @intFromFloat(std.math.clamp(@round(std.math.ldexp(x / size + 0.5, 32)), 0x1p30, 3 * 0x1p30 - 1));
+                }
+            }.f;
+            p.* = .{ .x = q(bd.x, box_size), .y = q(bd.y, box_size), .z = q(bd.z, box_size) };
+            m.* = @floatCast(bd.m);
+        }
+        const leaf_cap: u32 = if (envSet("WALK3_GROUPS_CAP")) |v| try std.fmt.parseInt(u32, v, 10) else 32;
+        const tree = try ref3.build(gpa, ipos, imass, .{ .box = box_size, .theta = 0.6, .leaf_cap = leaf_cap });
+        std.debug.print("leaf cap {d}: {d} nodes ({d:.3}/body)\n", .{ leaf_cap, tree.nodes.len, @as(f64, @floatFromInt(tree.nodes.len)) / @as(f64, @floatFromInt(n)) });
+        defer tree.deinit(gpa);
+        const nodes = tree.nodes;
+        const pos = tree.pos;
+        const eps: f64 = 0.01;
+
+        // ref3.walkGroups' ranges for node caps 64, 32 and 16, each also greedily merged into
+        // consecutive runs of at most 64 bodies, and fixed blocks of 64.
+        var all: std.ArrayList([2]u32) = .empty;
+        defer all.deinit(gpa);
+        const Cut = struct { name: []const u8, lo: usize, hi: usize };
+        var cuts: [7]Cut = undefined;
+        var nc: usize = 0;
+        for ([_]u32{ 64, 32, 16 }) |cap| {
+            const lo = all.items.len;
+            try groupRanges(gpa, nodes, cap, &all);
+            const mid = all.items.len;
+            if (cap == 64) {
+                var hist: [9]u32 = @splat(0);
+                for (all.items[lo..mid]) |r| hist[@min((r[1] - r[0] - 1) / 8, 8)] += 1;
+                std.debug.print("n={d}: {d} groups, mean {d:.1} bodies; by size 1-8..57-64,>64: {any}\n", .{ n, mid - lo, @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(mid - lo)), hist });
+            }
+            for (lo..mid) |k| {
+                const r = all.items[k];
+                const last = &all.items[all.items.len - 1];
+                if (all.items.len > mid and r[1] - last[0] <= 64) last[1] = r[1] else try all.append(gpa, r);
+            }
+            cuts[nc] = .{ .name = switch (cap) {
+                64 => "nodes<=64",
+                32 => "nodes<=32",
+                else => "nodes<=16",
+            }, .lo = lo, .hi = mid };
+            cuts[nc + 1] = .{ .name = switch (cap) {
+                64 => "nodes<=64 merged to 64",
+                32 => "nodes<=32 merged to 64",
+                else => "nodes<=16 merged to 64",
+            }, .lo = mid, .hi = all.items.len };
+            nc += 2;
+        }
+        const blo = all.items.len;
+        var b: u32 = 0;
+        while (b < n) : (b += 64) try all.append(gpa, .{ b, @min(b + 64, n) });
+        cuts[nc] = .{ .name = "blocks of 64", .lo = blo, .hi = all.items.len };
+
+        for (cuts) |cut_| {
+            const cut = struct { name: []const u8, r: []const [2]u32 }{ .name = cut_.name, .r = all.items[cut_.lo..cut_.hi] };
+            // About 4000 sampled groups, one walkBox per group (decisions are the group's).
+            const step = @max(cut.r.len / 4000, 1);
+            var sv: f64 = 0;
+            var sc: f64 = 0;
+            var sp: f64 = 0;
+            var halves: f64 = 0;
+            var k: usize = 0;
+            var cnt: f64 = 0;
+            while (k < cut.r.len) : (k += step) {
+                const r = cut.r[k];
+                var lo = pos[r[0]];
+                var hi = lo;
+                for (pos[r[0]..r[1]]) |p| {
+                    lo = .{ .x = @min(lo.x, p.x), .y = @min(lo.y, p.y), .z = @min(lo.z, p.z) };
+                    hi = .{ .x = @max(hi.x, p.x), .y = @max(hi.y, p.y), .z = @max(hi.z, p.z) };
+                }
+                var stt: ref3.Stats = .{};
+                _ = tree.walkBox(pos[r[0]], null, lo, hi, 1, eps, &stt);
+                sv += @floatFromInt(stt.visits);
+                sc += @floatFromInt(stt.cells);
+                sp += @floatFromInt(stt.pairs);
+                halves += @floatFromInt((r[1] - r[0] + 31) / 32);
+                cnt += 1;
+            }
+            const g: f64 = @floatFromInt(cut.r.len);
+            const nf: f64 = @floatFromInt(n);
+            std.debug.print("  {s}: {d} groups; per group visits {d:.0} cells {d:.0} leaf bodies {d:.0}; per body (lane work / n): visits {d:.0} cells {d:.0} pairs {d:.0}; wave32 halves per group {d:.2}\n", .{
+                cut.name, cut.r.len, sv / cnt, sc / cnt, sp / cnt, g * sv / cnt * 64 / nf, g * sc / cnt * 64 / nf, g * sp / cnt * 64 / nf, halves / cnt,
+            });
+        }
+
+        // Blocks of 64 and nodes<=64 groups, the opening test against k sub-boxes of 64/k
+        // consecutive bodies (a node is accepted only if every sub-box accepts it).
+        for ([_][]const u8{ "nodes<=64", "blocks of 64" }, [_]usize{ 0, 6 }) |name, ci| {
+            const rs = all.items[cuts[ci].lo..cuts[ci].hi];
+            for ([_]u32{ 2, 4, 8 }) |kb| {
+                const step = @max(rs.len / 4000, 1);
+                var sv: f64 = 0;
+                var sc: f64 = 0;
+                var sp: f64 = 0;
+                var cnt: f64 = 0;
+                var k: usize = 0;
+                while (k < rs.len) : (k += step) {
+                    const r = rs[k];
+                    var los: [8]ref3.Pos3 = undefined;
+                    var his: [8]ref3.Pos3 = undefined;
+                    var nb: usize = 0;
+                    var s0 = r[0];
+                    const sub = 64 / kb;
+                    while (s0 < r[1]) : (s0 += sub) {
+                        const e = @min(s0 + sub, r[1]);
+                        var lo = pos[s0];
+                        var hi = lo;
+                        for (pos[s0..e]) |p| {
+                            lo = .{ .x = @min(lo.x, p.x), .y = @min(lo.y, p.y), .z = @min(lo.z, p.z) };
+                            hi = .{ .x = @max(hi.x, p.x), .y = @max(hi.y, p.y), .z = @max(hi.z, p.z) };
+                        }
+                        los[nb] = lo;
+                        his[nb] = hi;
+                        nb += 1;
+                    }
+                    var idx: u32 = 0;
+                    while (idx != ref3.end) {
+                        const nd = nodes[idx];
+                        sv += 1;
+                        var d2: f64 = std.math.inf(f64);
+                        for (los[0..nb], his[0..nb]) |lo, hi| d2 = @min(d2, ref3.boxDist2(lo, hi, nd.com, tree.box));
+                        if (d2 > nd.open_r2 and d2 > 9 * eps * eps) {
+                            sc += 1;
+                            idx = nd.skip;
+                        } else if (ref3.isLeaf(nd)) {
+                            sp += @floatFromInt(ref3.nodeCount(nd));
+                            idx = nd.skip;
+                        } else idx = nd.child;
+                    }
+                    cnt += 1;
+                }
+                const g: f64 = @floatFromInt(rs.len);
+                const nf: f64 = @floatFromInt(n);
+                std.debug.print("  {s}, {d} sub-boxes: per group visits {d:.0} cells {d:.0} leaf bodies {d:.0}; per body (lane work / n): visits {d:.0} cells {d:.0} pairs {d:.0}\n", .{
+                    name, kb, sv / cnt, sc / cnt, sp / cnt, g * sv / cnt * 64 / nf, g * sc / cnt * 64 / nf, g * sp / cnt * 64 / nf,
+                });
+            }
+        }
+    }
+}
+
+/// Appends ref3.walkGroups' body ranges for groups of at most `cap` bodies.
+fn groupRanges(gpa: std.mem.Allocator, nodes: []const ref3.Node, cap: u32, out: *std.ArrayList([2]u32)) !void {
+    var idx: u32 = 0;
+    while (idx != ref3.end) {
+        const gn = nodes[idx];
+        if (!ref3.isLeaf(gn) and ref3.nodeCount(gn) > cap) {
+            idx = gn.child;
+            continue;
+        }
+        var ln = gn;
+        while (!ref3.isLeaf(ln)) ln = nodes[ln.child];
+        const first = ln.child & ~ref3.leaf_flag;
+        const stop = first + ref3.nodeCount(gn);
+        idx = gn.skip;
+        var b = first;
+        while (b < stop) {
+            const e = if (stop - first > cap) @min((b / cap + 1) * cap, stop) else stop;
+            try out.append(gpa, .{ b, e });
+            b = e;
         }
     }
 }

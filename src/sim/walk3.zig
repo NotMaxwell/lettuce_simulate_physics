@@ -93,6 +93,8 @@ pub const Walk3 = struct {
     /// Per-body walk pipelines; null where the device refused that workgroup size.
     pipes: [group_sizes.len]?*c.SDL_GPUComputePipeline,
     group_pipe: ?*c.SDL_GPUComputePipeline = null,
+    /// The group walk that also sums the potential (sim3_flag_potential); group_pipe skips it.
+    group_pot_pipe: ?*c.SDL_GPUComputePipeline = null,
     mode: Mode = .group,
     /// Body mode workgroup size; 0 picks autoGroupSize(n).
     group_size: u32 = 0,
@@ -108,6 +110,8 @@ pub const Walk3 = struct {
         var w: Walk3 = .{ .dev = dev, .pipes = @splat(null) };
         w.group_pipe = makePipeline(dev, "walkGroup64", group_bodies) orelse return error.GpuPipeline;
         errdefer c.SDL_ReleaseGPUComputePipeline(dev, w.group_pipe.?);
+        w.group_pot_pipe = makePipeline(dev, "walkGroupPot64", group_bodies) orelse return error.GpuPipeline;
+        errdefer c.SDL_ReleaseGPUComputePipeline(dev, w.group_pot_pipe.?);
         var any = false;
         inline for (group_sizes, &w.pipes) |gs, *p| {
             p.* = makePipeline(dev, std.fmt.comptimePrint("walk{d}", .{gs}), gs);
@@ -125,6 +129,7 @@ pub const Walk3 = struct {
     pub fn deinit(w: *Walk3) void {
         for (w.pipes) |p| if (p) |q| c.SDL_ReleaseGPUComputePipeline(w.dev, q);
         if (w.group_pipe) |q| c.SDL_ReleaseGPUComputePipeline(w.dev, q);
+        if (w.group_pot_pipe) |q| c.SDL_ReleaseGPUComputePipeline(w.dev, q);
         if (w.extra) |q| c.SDL_ReleaseGPUComputePipeline(w.dev, q);
         w.* = undefined;
     }
@@ -153,7 +158,8 @@ pub const Walk3 = struct {
     pub fn record(w: *Walk3, cmd0: *c.SDL_GPUCommandBuffer, b: Bindings, k: Kick) Error!*c.SDL_GPUCommandBuffer {
         const grouped = w.mode == .group;
         const gs = if (w.extra != null) w.extra_gs else if (grouped) group_bodies else if (w.group_size == 0) w.autoGroupSize(k.n) else w.group_size;
-        const pipe = if (w.extra) |e| e else if (grouped) w.group_pipe orelse return error.OutOfRange else for (group_sizes, w.pipes) |s, p| {
+        const group_pipe = if (k.flags & L.sim3_flag_potential != 0) w.group_pot_pipe else w.group_pipe;
+        const pipe = if (w.extra) |e| e else if (grouped) group_pipe orelse return error.OutOfRange else for (group_sizes, w.pipes) |s, p| {
             if (s == gs) break p orelse return error.OutOfRange;
         } else return error.OutOfRange;
         // Group mode: workgroups for the root and both children of every internal node, and at
