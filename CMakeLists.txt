@@ -44,15 +44,18 @@ message(STATUS "lettuce: MPI ${lettuce_use_mpi}")
 
 set(lettuce_use_cuda OFF)
 if(NOT LETTUCE_CUDA STREQUAL "OFF")
+  # The toolkit is looked for before enable_language(CUDA): the presets pin CMAKE_CUDA_COMPILER to
+  # clang++, so check_language(CUDA) always succeeds, and enable_language then dies in compiler
+  # detection on a machine without a toolkit instead of falling back to CPU-only.
+  find_package(CUDAToolkit QUIET)
   include(CheckLanguage)
   check_language(CUDA)
-  if(CMAKE_CUDA_COMPILER)
+  if(CUDAToolkit_FOUND AND CMAKE_CUDA_COMPILER)
     # H100 is sm_90. Pass -DCMAKE_CUDA_ARCHITECTURES="80;90" to also cover A100 nodes.
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
       set(CMAKE_CUDA_ARCHITECTURES 90)
     endif()
     enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
     # Clang compiles CUDA in the same dialect as the host code; nvcc 12 tops out at C++20, so the
     # .cu sources and the headers they include must stay C++20-clean.
     if(CMAKE_CUDA_COMPILER_ID STREQUAL "Clang")
@@ -63,7 +66,9 @@ if(NOT LETTUCE_CUDA STREQUAL "OFF")
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(lettuce_use_cuda ON)
   elseif(LETTUCE_CUDA STREQUAL "ON")
-    message(FATAL_ERROR "LETTUCE_CUDA=ON but no CUDA compiler was found (set CMAKE_CUDA_COMPILER or load the CUDA module)")
+    message(FATAL_ERROR "LETTUCE_CUDA=ON but no CUDA toolkit/compiler was found (install the CUDA toolkit, set CUDAToolkit_ROOT, or load the CUDA module)")
+  else()
+    message(STATUS "lettuce: CUDA OFF (no CUDA toolkit found; set CUDAToolkit_ROOT to <cuda> and, for Clang, CMAKE_CUDA_FLAGS=--cuda-path=<cuda>)")
   endif()
 endif()
 message(STATUS "lettuce: CUDA backend ${lettuce_use_cuda}")
