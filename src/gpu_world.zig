@@ -225,7 +225,12 @@ pub const Profile = struct {
     collide_ms: f32 = 0,
     game_ms: f32 = 0,
     samples: u32 = 0,
+    /// With `profile_detail`: ms per `detail_names` stage of the last sampled tick.
+    detail: [detail_names.len]f32 = @splat(0),
 };
+
+/// Stages of a detailed sample: the solver's, then the game passes after it.
+pub const detail_names = gs.Sim.lap_names ++ [_][]const u8{ "merge+hoop", "fire", "maxlevel+readback" };
 
 const Slot = struct {
     tb: *c.SDL_GPUTransferBuffer,
@@ -328,6 +333,9 @@ pub const GpuWorld = struct {
     /// Every this many ticks one tick is split into separately fenced command buffers and waited
     /// on, to time gravity and the solver (SDL_GPU has no timestamp queries). 0 = never.
     profile_every: u32 = 120,
+    /// Sampled ticks also wait after every solver dispatch group and game stage (Profile.detail).
+    profile_detail: bool = false,
+    dbg_fire_ticks: u32 = 0,
 
     /// Galaxy mode state (see loadGalaxy): fixed bounds, forced mutual gravity, own g and softening.
     galaxy_on: bool = false,
@@ -1070,10 +1078,19 @@ pub const GpuWorld = struct {
             } else gw.grav.apply(cmd, sp, balls, gw.gravityScale(sp), @import("gravity").default_softening);
         }
         cmd = try timer.lap(cmd, &gw.profile.gravity_ms);
-        gw.sim.step(cmd, sp);
-        cmd = try timer.lap(cmd, &gw.profile.collide_ms);
+        const detail = sample and gw.profile_detail;
+        if (detail) {
+            const t_sim = timer.t;
+            cmd = try gw.sim.stepLapped(cmd, sp, DetailLap{ .timer = &timer, .out = &gw.profile.detail });
+            gw.profile.collide_ms = msBetween(t_sim, timer.t);
+        } else {
+            gw.sim.step(cmd, sp);
+            cmd = try timer.lap(cmd, &gw.profile.collide_ms);
+        }
+        const t_game = timer.t;
         if (in.merging) gw.dispatch(cmd, .merge, &gp, divCeil(L.max_events - 1, L.group_size));
         if (!gw.galaxy_on) gw.dispatch(cmd, .hoop, &gp, groups);
+        if (detail) cmd = try timer.lap(cmd, &gw.profile.detail[gs.Sim.lap_names.len]);
 
         // Fire: roll the counters, conduct heat (Jacobi), update burning/burn-out, emit and move
         // particles. Uses this tick's broad-phase grid from the solver step above.
@@ -1082,6 +1099,7 @@ pub const GpuWorld = struct {
             gw.recordFire(cmd, &gp, b, sp, groups);
             if (gw.fire_wake > 0) gw.fire_wake -= 1;
         }
+        if (detail) cmd = try timer.lap(cmd, &gw.profile.detail[gs.Sim.lap_names.len + 1]);
         const want_diag = gw.galaxy_on and in.mutual_gravity and gw.count >= 2 and gw.pending_head >= gw.pending.items.len and (gw.diag_now or gw.tick_no % diag_every_ticks == 0);
         if (want_diag) {
             gw.diag_now = false;
@@ -1100,7 +1118,8 @@ pub const GpuWorld = struct {
         slot.fence = c.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse return gpuFail("SDL_SubmitGPUCommandBufferAndAcquireFence");
         if (sample) {
             _ = c.SDL_WaitForGPUFences(gw.dev, true, &slot.fence.?, 1);
-            gw.profile.game_ms = timer.since();
+            if (detail) gw.profile.detail[gs.Sim.lap_names.len + 2] = timer.since();
+            gw.profile.game_ms = msBetween(t_game, c.SDL_GetPerformanceCounter());
             gw.profile.samples += 1;
         }
         gw.write_slot = (gw.write_slot + 1) % ring;
@@ -1116,6 +1135,7 @@ pub const GpuWorld = struct {
         // Everything below early-outs on the GPU anyway; skipping the dispatches saves the
         // ~1.4 ms that 1M idle threads per pass cost.
         if (!(hot or burning or st.particles > 0 or st.ashes > 0)) return;
+        gw.dbg_fire_ticks += 1;
         gp.grid_cells_x = sp.grid_cells_x;
         gp.grid_cells_y = sp.grid_cells_y;
         gp.fx_flags = @intFromBool(hot);
@@ -1224,6 +1244,14 @@ pub const GpuWorld = struct {
         const grid = L.dispatchGrid(groups);
         c.SDL_DispatchGPUCompute(cp, grid[0], grid[1], 1);
         c.SDL_EndGPUComputePass(cp);
+    }
+};
+
+const DetailLap = struct {
+    timer: *Timer,
+    out: *[detail_names.len]f32,
+    pub fn lap(d: DetailLap, cmd: *c.SDL_GPUCommandBuffer, i: usize) !*c.SDL_GPUCommandBuffer {
+        return d.timer.lap(cmd, &d.out[i]);
     }
 };
 

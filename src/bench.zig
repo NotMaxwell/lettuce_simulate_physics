@@ -53,7 +53,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = it.next();
     const n = if (it.next()) |a| try std.fmt.parseInt(u32, a, 10) else 1000;
     const ticks = if (it.next()) |a| try std.fmt.parseInt(u32, a, 10) else 600;
-    if (it.next()) |mode| if (std.mem.eql(u8, mode, "gpu")) return gpuBench(n, ticks);
+    if (it.next()) |mode| if (std.mem.eql(u8, mode, "gpu")) {
+        const opt = it.next() orelse "";
+        return gpuBench(n, ticks, std.mem.indexOf(u8, opt, "detail") != null, std.mem.indexOf(u8, opt, "sorted") != null);
+    };
 
     const base: world.TickInput = .{ .merging = false, .random_explosions = false };
     var on = base;
@@ -145,7 +148,9 @@ fn ms(ns: u64) f64 {
 /// GPU world: balls uniformly random over the snapped play area, merging and random explosions
 /// off. Reports pipelined throughput (ticks submitted back to back, wall time / ticks, which is
 /// the GPU cost per tick once the queue is full) and a per-stage breakdown from blocking samples.
-fn gpuBench(n: u32, ticks: u32) !void {
+/// `detail` also times every solver stage and game stage separately (each sampled stage then
+/// pays its own submit+wait).
+fn gpuBench(n: u32, ticks: u32, detail: bool, sorted: bool) !void {
     if (n == 0 or n > L.max_balls_limit) {
         std.debug.print("gpu bench: ball count {d} out of range, expected 1..{d}\n", .{ n, L.max_balls_limit });
         std.process.exit(2);
@@ -171,7 +176,8 @@ fn gpuBench(n: u32, ticks: u32) !void {
         const m = nb.radius + cfg.wall;
         p.* = .{ .x = b.x + m + r.float(f32) * (b.w - 2 * m), .y = b.y + m + r.float(f32) * (b.h - 2 * m) };
     }
-    std.debug.print("gpu bench: {d} balls, {d} ticks, merging off, random explosions off\n", .{ n, ticks });
+    if (sorted) try sortSpawns(gpa, &gw, b);
+    std.debug.print("gpu bench: {d} balls, {d} ticks, merging off, random explosions off{s}\n", .{ n, ticks, if (sorted) ", spawned in grid-cell order" else "" });
 
     const freq: f64 = @floatFromInt(c.SDL_GetPerformanceFrequency());
     for ([_]bool{ true, false }) |grav| {
@@ -182,6 +188,7 @@ fn gpuBench(n: u32, ticks: u32) !void {
         for (0..10) |_| gw.tick(&w, in);
         gw.drain(&w);
 
+        gw.dbg_fire_ticks = 0;
         const t0 = c.SDL_GetPerformanceCounter();
         for (0..ticks) |_| gw.tick(&w, in);
         gw.drain(&w);
@@ -189,6 +196,10 @@ fn gpuBench(n: u32, ticks: u32) !void {
 
         const samples: u32 = @min(ticks, 30);
         gw.profile_every = 1;
+        gw.profile_detail = detail;
+        std.debug.print("DBG fire ticks pipelined {d}\n", .{gw.dbg_fire_ticks});
+        gw.dbg_fire_ticks = 0;
+        var dsum: [gpu_world.detail_names.len]f64 = @splat(0);
         var gsum: f64 = 0;
         var csum: f64 = 0;
         var osum: f64 = 0;
@@ -197,8 +208,10 @@ fn gpuBench(n: u32, ticks: u32) !void {
             gsum += gw.profile.gravity_ms;
             csum += gw.profile.collide_ms;
             osum += gw.profile.game_ms;
+            for (&dsum, gw.profile.detail) |*d, x| d.* += x;
         }
         gw.drain(&w);
+        std.debug.print("DBG fire ticks sampled {d}\n", .{gw.dbg_fire_ticks});
         const ns: f64 = @floatFromInt(samples);
         std.debug.print(
             \\[GPU mutual gravity {s}]
@@ -207,5 +220,39 @@ fn gpuBench(n: u32, ticks: u32) !void {
             \\  balls alive {d}
             \\
         , .{ if (grav) "ON " else "OFF", wall_ms / @as(f64, @floatFromInt(ticks)), ticks, samples, gsum / ns, csum / ns, osum / ns, gw.alive });
+        if (detail) {
+            std.debug.print("  detail ms:", .{});
+            for (gpu_world.detail_names, dsum) |name, d| std.debug.print(" {s} {d:.3}", .{ name, d / ns });
+            const st = gw.stats;
+            std.debug.print("\n  fire counters: burning {d} warm {d} particles {d} ashes {d}\n", .{ st.burning, st.warm, st.particles, st.ashes });
+        }
+    }
+}
+
+/// Experiment: reorder the queued spawns so ball ids follow the solver's row-major cell order.
+fn sortSpawns(gpa: std.mem.Allocator, gw: *gpu_world.GpuWorld, b: world.Rect) !void {
+    const Key = struct { key: u64, idx: u32 };
+    const n = gw.pending_pos.items.len;
+    const keys = try gpa.alloc(Key, n);
+    defer gpa.free(keys);
+    const cell = 2 * gw.max_radius;
+    const nx: u64 = @intFromFloat(@ceil(b.w / cell));
+    for (gw.pending_pos.items, keys, 0..) |p, *k, i| {
+        const cx: u64 = @intFromFloat(@max(0, (p.x - b.x) / cell));
+        const cy: u64 = @intFromFloat(@max(0, (p.y - b.y) / cell));
+        k.* = .{ .key = cy * nx + cx, .idx = @intCast(i) };
+    }
+    std.mem.sortUnstable(Key, keys, {}, struct {
+        fn lt(_: void, a: Key, c2: Key) bool {
+            return a.key < c2.key;
+        }
+    }.lt);
+    const pos = try gpa.dupe(world.Vec2, gw.pending_pos.items);
+    defer gpa.free(pos);
+    const nbs = try gpa.dupe(world.NewBall, gw.pending.items);
+    defer gpa.free(nbs);
+    for (keys, 0..) |k, i| {
+        gw.pending_pos.items[i] = pos[k.idx];
+        gw.pending.items[i] = nbs[k.idx];
     }
 }

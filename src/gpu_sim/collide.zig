@@ -205,19 +205,46 @@ pub const Sim = struct {
     /// Bind them as read-only storage buffers; per-ball data is in the id-order buffers.
     /// Record one tick. `p` must have gone through `prepare`.
     pub fn step(s: *Sim, cmd: *c.SDL_GPUCommandBuffer, p_in: L.SimParams) void {
-        if (p_in.ball_count == 0) return;
+        _ = s.stepLapped(cmd, p_in, NoLap{}) catch unreachable;
+    }
+
+    /// Detail stages `stepLapped` reports, in order.
+    pub const lap_names = [_][]const u8{ "integrate", "scan", "scatter", "gather", "color0", "color1", "color2", "color3", "finish" };
+
+    /// `step`, calling `lapper.lap(cmd, index into lap_names)` after each stage; it returns the
+    /// command buffer to continue in (a profiler submits and waits there).
+    pub fn stepLapped(s: *Sim, cmd_in: *c.SDL_GPUCommandBuffer, p_in: L.SimParams, lapper: anytype) !*c.SDL_GPUCommandBuffer {
+        var cmd = cmd_in;
+        if (p_in.ball_count == 0) return cmd;
         var p = p_in;
         if (s.heat_buf == null or s.fx_buf == null) p.flags &= ~L.sim_flag_impact_heat;
         s.record(cmd, p, .integrate);
+        cmd = try lapper.lap(cmd, 0);
         s.record(cmd, p, .scan);
-        s.record(cmd, p, .scatter);
+        cmd = try lapper.lap(cmd, 1);
+        s.recordScatter(cmd, p);
+        cmd = try lapper.lap(cmd, 2);
+        s.recordGather(cmd, p);
+        cmd = try lapper.lap(cmd, 3);
         // Ghost mode: no contact response. Binning (integrate/scan/scatter) still ran, so the
         // grid other passes read is valid, and `finish` copies the unchanged sorted state back.
         const ghost = (p.flags & L.sim_collide_mask) >> L.sim_collide_shift == @intFromEnum(L.CollideMode.ghost);
         var it: u32 = 0;
-        while (!ghost and it < s.iterations) : (it += 1) s.recordCollide(cmd, p, it);
+        while (!ghost and it < s.iterations) : (it += 1) {
+            for (0..4) |color| {
+                s.recordColor(cmd, p, it, @intCast(color));
+                cmd = try lapper.lap(cmd, 4 + color);
+            }
+        }
         s.record(cmd, p, .finish);
+        return lapper.lap(cmd, 8);
     }
+
+    const NoLap = struct {
+        pub fn lap(_: NoLap, cmd: *c.SDL_GPUCommandBuffer, _: usize) error{}!*c.SDL_GPUCommandBuffer {
+            return cmd;
+        }
+    };
 
     /// Record one stage of the tick. `step` is the normal entry point; this is public so a
     /// profiler can repeat a single stage (SDL_GPU has no timestamp queries). `.collide`
@@ -251,9 +278,8 @@ pub const Sim = struct {
                 }
             },
             .scatter => {
-                s.push(cmd, 0, &p);
-                s.pass(cmd, .scatter, &.{ s.ball_cell, s.counts }, &.{ s.sorted_id, s.ball_slot }, groups);
-                s.pass(cmd, .gather, &.{ s.pos, s.vel, s.body, s.counts, s.sorted_id }, &.{ s.s_prm, s.s_vel, s.s_spin }, groups);
+                s.recordScatter(cmd, p);
+                s.recordGather(cmd, p);
             },
             .collide => s.recordCollide(cmd, p, 0),
             .finish => {
@@ -263,15 +289,30 @@ pub const Sim = struct {
         }
     }
 
+    fn recordScatter(s: *Sim, cmd: *c.SDL_GPUCommandBuffer, p: L.SimParams) void {
+        s.push(cmd, 0, &p);
+        s.pass(cmd, .scatter, &.{ s.ball_cell, s.counts }, &.{ s.sorted_id, s.ball_slot }, divCeil(p.ball_count, L.group_size));
+    }
+
+    fn recordGather(s: *Sim, cmd: *c.SDL_GPUCommandBuffer, p: L.SimParams) void {
+        s.push(cmd, 0, &p);
+        s.pass(cmd, .gather, &.{ s.pos, s.vel, s.body, s.counts, s.sorted_id }, &.{ s.s_prm, s.s_vel, s.s_spin }, divCeil(p.ball_count, L.group_size));
+    }
+
     fn recordCollide(s: *Sim, cmd: *c.SDL_GPUCommandBuffer, p: L.SimParams, it: u32) void {
-        for (0..2) |cy| for (0..2) |cx| {
-            const per_row = (p.grid_cells_x -| @as(u32, @intCast(cx)) + 1) / 2;
-            const per_col = (p.grid_cells_y -| @as(u32, @intCast(cy)) + 1) / 2;
-            if (per_row == 0 or per_col == 0) continue;
-            s.push(cmd, 0, &p);
-            s.push(cmd, 1, &ColorParams{ .color_x = @intCast(cx), .color_y = @intCast(cy), .iteration = it, .rest_speed = s.rest_speed, .elastic = @intFromBool(s.elastic) });
-            s.pass(cmd, .colored, &.{ s.body, s.counts, s.sorted_id, s.meta }, &.{ s.s_prm, s.s_vel, s.s_spin, s.events }, divCeil(per_row * per_col, L.group_size));
-        };
+        for (0..4) |color| s.recordColor(cmd, p, it, @intCast(color));
+    }
+
+    /// One of the four colored Gauss-Seidel dispatches (color = cx + 2 * cy).
+    fn recordColor(s: *Sim, cmd: *c.SDL_GPUCommandBuffer, p: L.SimParams, it: u32, color: u32) void {
+        const cx = color % 2;
+        const cy = color / 2;
+        const per_row = (p.grid_cells_x -| cx + 1) / 2;
+        const per_col = (p.grid_cells_y -| cy + 1) / 2;
+        if (per_row == 0 or per_col == 0) return;
+        s.push(cmd, 0, &p);
+        s.push(cmd, 1, &ColorParams{ .color_x = cx, .color_y = cy, .iteration = it, .rest_speed = s.rest_speed, .elastic = @intFromBool(s.elastic) });
+        s.pass(cmd, .colored, &.{ s.body, s.counts, s.sorted_id, s.meta }, &.{ s.s_prm, s.s_vel, s.s_spin, s.events }, divCeil(per_row * per_col, L.group_size));
     }
 
     fn alloc(s: *Sim, size: u32) Error!Buffer {
