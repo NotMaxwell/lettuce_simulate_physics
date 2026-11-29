@@ -179,10 +179,13 @@ fn windowCount(keys: []const u64, i: usize, prefix: u32, cap: u32) u32 {
 pub const Params = struct {
     box: f64,
     theta: f64,
-    leaf_cap: u32 = 32,
+    leaf_cap: u32 = default_leaf_cap,
     /// Criterion geometry: the bounding box of the node's bodies (default, what the design table measured)
     /// or the smallest enclosing prefix cell. Only `open_r2` differs; the layout is the same.
     tight: bool = true,
+
+    /// The GPU build's cap (k3/common.zig leaf_cap_bodies; tree3_tests compares the two builds).
+    pub const default_leaf_cap: u32 = 32;
 };
 
 pub const Tree = struct {
@@ -391,6 +394,8 @@ fn leafMoment(pos: []const Pos3, mass: []const f32, box: f64) Moment {
         }
     }
     for (&mo.c) |*c| c.* /= mo.m;
+    // m x / m can round off x, which would leave a one-body leaf a 1e-35 quadrupole instead of 0.
+    if (pos.len == 1) mo.c = .{ phys(pos[0].x, box), phys(pos[0].y, box), phys(pos[0].z, box) };
     for (pos, mass) |p, m| addQuad(&mo.q, m, .{ phys(p.x, box) - mo.c[0], phys(p.y, box) - mo.c[1], phys(p.z, box) - mo.c[2] });
     return mo;
 }

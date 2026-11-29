@@ -67,6 +67,8 @@ const Variant = struct {
     blocks: bool = false,
     /// Load each visited node's quadrupole with the node, before the opening test.
     prefetch_quad: bool = false,
+    /// walkGroupBatched instead of walkGroup's one node at a time.
+    batched: bool = false,
 };
 
 const Acc = struct {
@@ -295,9 +297,25 @@ inline fn runEnd(x: u32) u32 {
     return hi;
 }
 
+/// Batched traversal (walkGroupBatched): entries are node indices, bit 31 set on a left child,
+/// whose right sibling (its rope) is pushed when it is popped.
+const left_flag: u32 = 0x8000_0000;
+/// Stack entries before the batch size is cut back; the slack holds the growth past it (stackCut).
+/// Shared memory limits the waves in flight here, so it is kept to about 3.5 KB: the stack is
+/// cut back past stack_cap (stackCut), and the batch's cells are kept as node indices, their data
+/// loaded again where they are summed.
+const stack_cap: u32 = 256;
+const stack_slack: u32 = 96;
+const sh_stack = C.Shared(u32, stack_cap + stack_slack, "sh_stack");
+const sh_scan = C.Shared(u32, max_group, "sh_scan");
+/// The batch's accepted cells in [0, 64) as node indices; its opened leaves' first bodies in
+/// [64, 128) and counts in [128, 192).
+const sh_list = C.Shared(u32, 3 * max_group, "sh_list");
+
 /// The shared walk of bodies [g0, g0 + gn). Every thread runs it (barriers); threads past gn
 /// shadow body g0 and store nothing.
 inline fn walkGroup(comptime gs: u32, g0: u32, gn: u32, lid: u32, comptime vr: Variant) void {
+    if (vr.batched) return walkGroupBatched(gs, g0, gn, lid, vr);
     var lo = C.load(pos, g0);
     var hi = lo;
     var k: u32 = 1;
@@ -341,31 +359,174 @@ inline fn walkGroup(comptime gs: u32, g0: u32, gn: u32, lid: u32, comptime vr: V
             } else cellTerm(&a, if (vr.prefetch_quad) nq else C.load(quads, idx), nd.mass, rx, ry, rz, rx * rx + ry * ry + rz * rz, eps2, vr.pot);
             idx = nd.skip;
         } else if (nd.child & leaf_flag != 0) {
-            const lfirst = nd.child & ~leaf_flag;
-            const stop = if (vr.no_leaf) lfirst else lfirst + (nd.info & count_mask);
-            var tb = lfirst;
-            while (tb < stop) : (tb += gs) {
-                const tn = @min(gs, stop - tb);
-                // The previous tile is consumed before it is overwritten.
-                C.barrier();
-                if (lid < tn) {
-                    const p = if (vr.no_leaf_mem) L.Pos3{ .x = lo.x +% lid, .y = lo.y, .z = lo.z } else C.load(pos, tb + lid);
-                    const m = (if (vr.no_leaf_mem) bs else C.load(mass, tb + lid)) * inv_bs2;
-                    sh_tile[lid] = .{ .x = p.x, .y = p.y, .z = p.z, .m = m };
-                }
-                C.barrier();
-                // Self pair by index, as in ref3; branch-free so the loop can be unrolled.
-                var t: u32 = 0;
-                while (t + 1 < tn) : (t += 2) {
-                    quantaPair(&a, tb + t == i, me, t, eps2_q, vr.pot);
-                    quantaPair(&a, tb + t + 1 == i, me, t + 1, eps2_q, vr.pot);
-                }
-                if (t < tn) quantaPair(&a, tb + t == i, me, t, eps2_q, vr.pot);
-            }
+            leafPairs(gs, &a, nd.child & ~leaf_flag, if (vr.no_leaf) 0 else nd.info & count_mask, lid, i, me, lo, bs, inv_bs2, eps2_q, vr);
             idx = nd.skip;
         } else idx = nd.child;
     }
     if (active) finish(i, a, vr);
+}
+
+/// walkGroup with the opening tests done 64 at a time: each batch pops up to gs stack entries,
+/// one per thread, so a node costs one thread's test and its loads overlap with the batch's
+/// others, instead of a uniform test and a dependent load per node for the whole workgroup.
+/// The interaction list is walkGroup's (the same test on the same box); only the order of the
+/// sum differs: batch by batch, cells in stack order, then the batch's leaves.
+inline fn walkGroupBatched(comptime gs: u32, g0: u32, gn: u32, lid: u32, comptime vr: Variant) void {
+    var lo = C.load(pos, g0);
+    var hi = lo;
+    var k: u32 = 1;
+    while (k < gn) : (k += 1) {
+        const p = C.load(pos, g0 + k);
+        lo = .{ .x = @min(lo.x, p.x), .y = @min(lo.y, p.y), .z = @min(lo.z, p.z) };
+        hi = .{ .x = @max(hi.x, p.x), .y = @max(hi.y, p.y), .z = @max(hi.z, p.z) };
+    }
+    const active = lid < gn;
+    const i = if (active) g0 + lid else g0;
+    const me = C.load(pos, i);
+    const bs = params.box_scale;
+    const eps2 = params.eps2;
+    const near2 = 9 * eps2;
+    const mx = C.delta(me.x, lo.x) * bs;
+    const my = C.delta(me.y, lo.y) * bs;
+    const mz = C.delta(me.z, lo.z) * bs;
+    const inv_bs2 = 1 / (bs * bs);
+    const eps2_q = eps2 * inv_bs2;
+    // Runtime zero: comptime indices into workgroup arrays miscompile.
+    const z = lid - lid;
+    var a: Acc = .{};
+
+    // The previous group's last batch may still be reading the stack.
+    C.barrier();
+    if (lid == 0) sh_stack[z] = 0;
+    var size: u32 = 1;
+    while (size > 0) {
+        const kk = stackCut(gs, size);
+        const mine = lid < kk;
+        const e = if (mine) sh_stack[size - 1 - lid] else 0;
+        // Every pop is read before a push overwrites it.
+        C.barrier();
+        var x: u32 = 0;
+        var nd: L.Node = undefined;
+        var accept = false;
+        var leaf = false;
+        var left = false;
+        if (mine) {
+            x = e & ~left_flag;
+            left = e & left_flag != 0;
+            nd = C.load(nodes, x);
+            // ref3.boxDist2 in quanta^2, scaled once.
+            const gx: f32 = @floatFromInt(gap(lo.x, hi.x, nd.com.x));
+            const gy: f32 = @floatFromInt(gap(lo.y, hi.y, nd.com.y));
+            const gz: f32 = @floatFromInt(gap(lo.z, hi.z, nd.com.z));
+            const d2 = (gx * gx + gy * gy + gz * gz) * (bs * bs);
+            accept = d2 > nd.open_r2 and d2 > near2;
+            leaf = !accept and nd.child & leaf_flag != 0;
+        }
+        const open = mine and !accept and !leaf;
+        const n_push: u32 = @as(u32, @intFromBool(left)) + @intFromBool(open);
+        // Cells, leaves and pushes counted in one word, 8 bits each (at most 2 * 64 per field).
+        const v: u32 = @as(u32, @intFromBool(accept)) | @as(u32, @intFromBool(leaf)) << 8 | n_push << 16;
+        const incl = scan64(v, lid, z);
+        const total = sh_scan[z + max_group - 1];
+        const ex = incl - v;
+        if (accept) sh_list[ex & 0xff] = x;
+        if (leaf) {
+            const at_leaf = max_group + ((ex >> 8) & 0xff);
+            sh_list[at_leaf] = nd.child & ~leaf_flag;
+            sh_list[at_leaf + max_group] = nd.info & count_mask;
+        }
+        var at = size - kk + (ex >> 16);
+        if (left) {
+            sh_stack[at] = nd.skip;
+            at += 1;
+        }
+        if (open) sh_stack[at] = nd.child | left_flag;
+        C.barrier();
+        a.visits += kk;
+        size = size - kk + (total >> 16);
+
+        const n_cell = total & 0xff;
+        var c: u32 = 0;
+        // Two cells per step, so the second's loads overlap the first's.
+        while (c + 1 < n_cell) : (c += 2) {
+            const x0 = sh_list[c];
+            const x1 = sh_list[c + 1];
+            const n0 = C.load(nodes, x0);
+            const n1 = C.load(nodes, x1);
+            const q0 = if (vr.no_cell) undefined else C.load(quads, x0);
+            const q1 = if (vr.no_cell) undefined else C.load(quads, x1);
+            groupCell(&a, n0, q0, lo, mx, my, mz, bs, eps2, vr);
+            groupCell(&a, n1, q1, lo, mx, my, mz, bs, eps2, vr);
+        }
+        if (c < n_cell) {
+            const x0 = sh_list[c];
+            groupCell(&a, C.load(nodes, x0), if (vr.no_cell) undefined else C.load(quads, x0), lo, mx, my, mz, bs, eps2, vr);
+        }
+        const n_leaf = (total >> 8) & 0xff;
+        var l: u32 = 0;
+        while (l < n_leaf) : (l += 1) {
+            leafPairs(gs, &a, sh_list[max_group + l], if (vr.no_leaf) 0 else sh_list[2 * max_group + l], lid, i, me, lo, bs, inv_bs2, eps2_q, vr);
+        }
+    }
+    if (active) finish(i, a, vr);
+}
+
+/// Entries the next batch pops: up to gs, and no more than keep size + pops (each pop pushes at
+/// most two) within stack_cap. At or past it, single pops descend one level per push, so the
+/// stack grows by at most the tree depth (< 64 for 63-bit keys) past stack_cap: stack_slack.
+inline fn stackCut(comptime gs: u32, size: u32) u32 {
+    return if (size >= stack_cap) 1 else @min(@min(gs, size), stack_cap - size);
+}
+
+/// Cell term of node nd for the group walk: r from the box corner (walkGroup).
+inline fn groupCell(a: *Acc, nd: L.Node, q: L.NodeQuad, lo: L.Pos3, mx: f32, my: f32, mz: f32, bs: f32, eps2: f32, comptime vr: Variant) void {
+    const rx = C.delta(lo.x, nd.com.x) * bs + mx;
+    const ry = C.delta(lo.y, nd.com.y) * bs + my;
+    const rz = C.delta(lo.z, nd.com.z) * bs + mz;
+    if (vr.no_cell) {
+        a.x += nd.mass * rx;
+    } else cellTerm(a, q, nd.mass, rx, ry, rz, rx * rx + ry * ry + rz * rz, eps2, vr.pot);
+}
+
+/// Inclusive prefix sum of v over the 64 threads (Hillis-Steele); the total is left in
+/// sh_scan[63].
+inline fn scan64(v: u32, lid: u32, z: u32) u32 {
+    var s = v;
+    sh_scan[z + lid] = s;
+    C.barrier();
+    var off: u32 = 1;
+    while (off < max_group) : (off *= 2) {
+        const t = if (lid >= off) sh_scan[lid - off] else 0;
+        C.barrier();
+        s += t;
+        sh_scan[lid] = s;
+        C.barrier();
+    }
+    return s;
+}
+
+/// Pairs with the count bodies from lfirst, in tiles of gs through shared memory.
+inline fn leafPairs(comptime gs: u32, a: *Acc, lfirst: u32, count: u32, lid: u32, i: u32, me: L.Pos3, lo: L.Pos3, bs: f32, inv_bs2: f32, eps2_q: f32, comptime vr: Variant) void {
+    const stop = lfirst + count;
+    var tb = lfirst;
+    while (tb < stop) : (tb += gs) {
+        const tn = @min(gs, stop - tb);
+        // The previous tile is consumed before it is overwritten.
+        C.barrier();
+        if (lid < tn) {
+            const p = if (vr.no_leaf_mem) L.Pos3{ .x = lo.x +% lid, .y = lo.y, .z = lo.z } else C.load(pos, tb + lid);
+            const m = (if (vr.no_leaf_mem) bs else C.load(mass, tb + lid)) * inv_bs2;
+            sh_tile[lid] = .{ .x = p.x, .y = p.y, .z = p.z, .m = m };
+        }
+        C.barrier();
+        // Self pair by index, as in ref3; branch-free so the loop can be unrolled.
+        var t: u32 = 0;
+        while (t + 1 < tn) : (t += 2) {
+            quantaPair(a, tb + t == i, me, t, eps2_q, vr.pot);
+            quantaPair(a, tb + t + 1 == i, me, t + 1, eps2_q, vr.pot);
+        }
+        if (t < tn) quantaPair(a, tb + t == i, me, t, eps2_q, vr.pot);
+    }
 }
 
 /// Distance in quanta from v to the interval [l, h] (open domain: no wrap).
@@ -458,4 +619,16 @@ export fn walkGroupPrefetch64() callconv(cc(64)) void {
 }
 export fn walkGroupBlocksPrefetch64() callconv(cc(64)) void {
     walkNodes(64, .{ .pot = false, .blocks = true, .prefetch_quad = true });
+}
+export fn walkGroupBatched64() callconv(cc(64)) void {
+    walkNodes(64, .{ .pot = false, .batched = true });
+}
+export fn walkGroupBatchedPot64() callconv(cc(64)) void {
+    walkNodes(64, .{ .batched = true });
+}
+export fn walkGroupBatchedNoLeaf64() callconv(cc(64)) void {
+    walkNodes(64, .{ .pot = false, .batched = true, .no_leaf = true });
+}
+export fn walkGroupBatchedNoCell64() callconv(cc(64)) void {
+    walkNodes(64, .{ .pot = false, .batched = true, .no_leaf = true, .no_cell = true });
 }
