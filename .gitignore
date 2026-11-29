@@ -5,3 +5,5 @@ out/
 *.snap
 cmake-build-*/
 .idea/
+
+__pycache__/
